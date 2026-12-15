@@ -36,7 +36,7 @@ esac
                 subprocess.run(["/bin/sh", "-s", "--", *args], input=script, text=True, cwd=root, check=True)
 
             output = root / "helper"
-            subprocess.run(["Scripts/swiftc.sh", "Sources/PowerEvents.swift", "Sources/PowerMonitor.swift",
+            subprocess.run(["Scripts/swiftc.sh", "Sources/BatteryTimer.swift", "Sources/PowerEvents.swift", "Sources/PowerMonitor.swift",
                             "-o", str(output)], cwd=ROOT, check=True)
             binary = output.read_bytes()
             plist = plistlib.dumps({"Label": "test"})

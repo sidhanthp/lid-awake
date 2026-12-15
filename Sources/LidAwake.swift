@@ -26,8 +26,12 @@ private struct SystemSnapshot {
     let helperInstalled: Bool
     let helperRunning: Bool
     let helperConflict: Bool
-    var minutes = 0
-    var deadline: Date? = nil
+    var request = BatteryTimer()
+    var session: Int?
+    var deadline: Date? {
+        guard let session, session > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(session))
+    }
     var needsUpdate = false
     let helperState: String
 }
@@ -68,9 +72,21 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         statusItem.button?.image = LidBuddy.sleeping.image
         observeChanges()
         refreshStatus()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+    }
+
+    private func scheduleRefresh() {
+        refreshTimer?.invalidate()
+        var delay: TimeInterval = 60
+        if let end = snapshot.deadline, snapshot.helperState == "timed" {
+            let seconds = end.timeIntervalSinceNow
+            // Refresh as the displayed minute changes, including the final second.
+            delay = BatteryTimer.nextRefresh(seconds: seconds)
+        }
+        let timer = Timer(fire: Date(timeIntervalSinceNow: delay), interval: 0, repeats: false) { [weak self] _ in
             self?.refreshStatus()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -95,6 +111,7 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             let result = Self.readSnapshot()
             DispatchQueue.main.async {
                 self.snapshot = result
+                self.scheduleRefresh()
                 self.refreshInFlight = false
                 self.rebuildMenu()
                 if self.refreshPending {
@@ -121,16 +138,11 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         let statePath = helperConflict ? (configuredStatePath ?? AppConfig.statePath.path) : AppConfig.statePath.path
 
         let fields = (try? String(contentsOfFile: statePath, encoding: .utf8))?
-            .split(whereSeparator: \.isWhitespace).map(String.init) ?? []
+            .split(whereSeparator: \.isWhitespace) ?? []
         let enabled = fields.first == "1"
-        let minutes = fields.count == 3 ? Int(fields[1]) ?? 0 : 0
-        let session = (try? String(contentsOf: AppConfig.systemSupportDirectory.appendingPathComponent("battery-session"),
-                                   encoding: .utf8))?.split(whereSeparator: \.isWhitespace).map(String.init) ?? []
-        var deadline: Date?
-        if enabled, minutes > 0, session.count == 2, session[0] == fields[2],
-           let seconds = TimeInterval(session[1]), seconds > 0 {
-            deadline = Date(timeIntervalSince1970: seconds)
-        }
+        let request = BatteryTimer(fields)
+        let session = request.session(try? String(contentsOf:
+            AppConfig.systemSupportDirectory.appendingPathComponent("battery-session"), encoding: .utf8))
         let installedData = try? Data(contentsOf: URL(fileURLWithPath: AppConfig.helperPath))
         let needsUpdate = helperInstalled && !(installedData.map { resourceHashMatches($0, named: "power-monitor") } ?? false)
 
@@ -156,8 +168,8 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             helperInstalled: helperInstalled,
             helperRunning: helperRunning,
             helperConflict: helperConflict,
-            minutes: minutes,
-            deadline: deadline,
+            request: request,
+            session: session,
             needsUpdate: needsUpdate,
             helperState: helperState
         )
@@ -221,11 +233,14 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
     private func rebuildMenu() {
         guard let button = statusItem.button else { return }
         let thermal = snapshot.helperRunning && snapshot.helperState == "thermal"
-        let duration = snapshot.minutes == 120 ? "2 hr" : "\(snapshot.minutes) min"
+        let duration = snapshot.request.minutes == 120 ? "2 hr" : "\(snapshot.request.minutes) min"
+        let now = Int(Date().timeIntervalSince1970)
+        let selected = snapshot.enabled ? snapshot.request.selectedMinutes(session: snapshot.session, now: now) : 0
         let timed = snapshot.powerSource == .battery && snapshot.helperState == "timed"
-            && snapshot.sleepDisabled && snapshot.enabled
-        let remaining = snapshot.deadline.map { max(0, Int(ceil($0.timeIntervalSinceNow / 60))) } ?? 0
-        let needsAttention = snapshot.helperConflict || snapshot.helperState == "error"
+            && snapshot.sleepDisabled && snapshot.helperRunning && selected > 0 && (snapshot.session ?? 0) > now
+        let remaining = timed ? Int(ceil(Double((snapshot.session ?? now) - now) / 60)) : 0
+        let overdue = snapshot.powerSource == .battery && snapshot.sleepDisabled && !timed && snapshot.enabled
+        let needsAttention = overdue || snapshot.helperConflict || snapshot.helperState == "error"
             || (snapshot.enabled && !snapshot.helperRunning)
             || (snapshot.helperInstalled && !snapshot.helperRunning)
         let awake = timed || (snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled)
@@ -242,12 +257,16 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         } else if thermal {
             tooltipStatus = "paused to cool down"
         } else if snapshot.needsUpdate {
-            tooltipStatus = "update the background monitor for thermal protection"
+            tooltipStatus = "update the background monitor for one-time timers"
         } else if snapshot.enabled && snapshot.powerSource == .unknown {
             tooltipStatus = "power source unavailable"
         } else if timed {
             tooltipStatus = "awake on battery, \(remaining) min left"
-        } else if snapshot.enabled && snapshot.minutes > 0 {
+        } else if overdue {
+            tooltipStatus = "sleep is still disabled on battery"
+        } else if snapshot.enabled && snapshot.powerSource == .battery {
+            tooltipStatus = "normal sleep on battery"
+        } else if snapshot.enabled && selected > 0 {
             tooltipStatus = "awake on AC and for \(duration) after unplugging"
         } else if snapshot.enabled {
             tooltipStatus = "enabled on AC; normal sleep on battery"
@@ -273,25 +292,31 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         toggle.isEnabled = !actionInFlight && !snapshot.helperConflict
         menu.addItem(toggle)
 
-        let battery = NSMenuItem(title: "After Unplugging", action: nil, keyEquivalent: "")
+        let battery = NSMenuItem(title: "Battery Timer", action: nil, keyEquivalent: "")
         let choices = NSMenu()
         choices.autoenablesItems = false
-        for minutes in [0, 15, 30, 60, 120] {
+        for minutes in [0] + BatteryTimer.choices {
             let title = minutes == 0 ? "Sleep Normally" : minutes == 120 ? "Stay Awake for 2 Hours" : "Stay Awake for \(minutes) Minutes"
             let item = NSMenuItem(title: title, action: #selector(selectDuration(_:)), keyEquivalent: "")
             item.target = self
             item.tag = minutes
-            item.state = snapshot.minutes == minutes ? .on : .off
+            item.isEnabled = !thermal || minutes == 0
+            item.state = selected == minutes ? .on : .off
             choices.addItem(item)
         }
+        choices.addItem(.separator())
+        let remember = NSMenuItem(title: "Remember for Every Unplug", action: #selector(toggleRepeat), keyEquivalent: "")
+        remember.target = self
+        remember.state = snapshot.request.repeats ? .on : .off
+        choices.addItem(remember)
         battery.submenu = choices
         battery.isEnabled = snapshot.enabled && !actionInFlight && !snapshot.helperConflict
         menu.addItem(battery)
-        if snapshot.powerSource == .battery && snapshot.minutes > 0 && snapshot.enabled {
-            let item = NSMenuItem(title: snapshot.minutes == 120 ? "Restart 2-Hour Timer" : "Restart \(snapshot.minutes)-Minute Timer", action: #selector(selectDuration(_:)), keyEquivalent: "")
-            item.tag = snapshot.minutes
+        if snapshot.request.minutes > 0 && snapshot.enabled {
+            let item = NSMenuItem(title: "Restart Last Timer (\(duration))", action: #selector(selectDuration(_:)), keyEquivalent: "")
+            item.tag = snapshot.request.minutes
             item.target = self
-            item.isEnabled = battery.isEnabled
+            item.isEnabled = battery.isEnabled && !thermal
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -324,7 +349,7 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         } else if snapshot.enabled && snapshot.powerSource == .battery && !snapshot.sleepDisabled {
             statusTitle = "Status: Normal sleep on battery"
         } else if snapshot.enabled && snapshot.powerSource == .battery {
-            statusTitle = "Status: Previous sleep setting remains active"
+            statusTitle = "Status: Sleep is still disabled on battery"
         } else if snapshot.enabled && snapshot.powerSource == .ac {
             statusTitle = "Status: Awake setting not confirmed"
         } else if !snapshot.enabled && snapshot.helperRunning && snapshot.helperState == "active" {
@@ -338,8 +363,14 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         status.isEnabled = false
         menu.addItem(status)
 
-        let detail = snapshot.minutes == 0 ? "Normal sleep on battery" :
-            "After unplugging: \(duration) or until 20% battery"
+        let detail: String
+        if snapshot.request.repeats && snapshot.request.minutes > 0 {
+            detail = "Every unplug: \(duration) or until 20% battery"
+        } else if selected > 0 {
+            detail = timed ? "One time · Stops at 20% battery" : "Next unplug only: \(duration) or until 20% battery"
+        } else {
+            detail = "No battery timer scheduled"
+        }
         let behavior = NSMenuItem(title: snapshot.enabled ? detail : "Turn on to configure battery use", action: nil, keyEquivalent: "")
         behavior.isEnabled = false
         menu.addItem(behavior)
@@ -406,11 +437,24 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
 
     @objc private func selectDuration(_ sender: NSMenuItem) {
         guard snapshot.enabled, !actionInFlight, !snapshot.helperConflict else { return }
-        let minutes = sender.tag
+        var request = snapshot.request
+        request.select(sender.tag)
+        apply(request)
+    }
+
+    @objc private func toggleRepeat() {
+        guard snapshot.enabled, !actionInFlight, !snapshot.helperConflict else { return }
+        var request = snapshot.request
+        if request.id.isEmpty { request.id = UUID().uuidString }
+        request.mode = request.repeats ? .once : .every
+        apply(request)
+    }
+
+    private func apply(_ request: BatteryTimer) {
         let save = { [weak self] in
             guard let self else { return }
             do {
-                try self.writeState(true, minutes: minutes)
+                try self.writeState(true, request: request)
             } catch {
                 self.showAlert(title: "Couldn’t save the timer", message: error.localizedDescription)
             }
@@ -423,17 +467,15 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func writeState(_ enabled: Bool, minutes: Int? = nil) throws {
+    private func writeState(_ enabled: Bool, request: BatteryTimer? = nil) throws {
         try FileManager.default.createDirectory(
             at: AppConfig.supportDirectory,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o755]
         )
-        let duration = minutes ?? snapshot.minutes
-        var state = enabled ? "1\n" : "0\n"
-        if duration > 0 {
-            state += "\(duration) \(UUID().uuidString)\n"
-        }
+        var preference = request ?? snapshot.request
+        if request == nil && !preference.repeats { preference.mode = .idle }
+        let state = preference.serialized(enabled: enabled)
         try state.write(to: AppConfig.statePath, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: AppConfig.statePath.path)
     }

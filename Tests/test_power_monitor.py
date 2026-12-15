@@ -16,7 +16,7 @@ MONITOR = ROOT / "build" / "monitor-test"
 class PowerMonitorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["Scripts/swiftc.sh", "-DTESTING", "Sources/PowerEvents.swift",
+        subprocess.run(["Scripts/swiftc.sh", "-DTESTING", "Sources/BatteryTimer.swift", "Sources/PowerEvents.swift",
                         "Sources/PowerMonitor.swift", "Tests/MonitorHarness.swift", "-o", str(MONITOR)],
                        cwd=ROOT, check=True)
 
@@ -141,8 +141,90 @@ esac
             self.fail(f"monitor did not stop within the test window: {stderr}")
         self.assertEqual(process.returncode, 0, stderr)
 
-    def select_timer(self, minutes=5):
-        self.state_file.write_text(f"1\n{minutes} 12345678-ABCD-ABCD-ABCD-123456789012\n")
+    def select_timer(self, minutes=5, mode="once"):
+        self.state_file.write_text(f"1\n{minutes} 12345678-ABCD-ABCD-ABCD-123456789012 {mode}\n")
+
+    def test_checkmarks_restart_and_countdown_boundaries(self):
+        subprocess.run([str(MONITOR), "--check-menu"], check=True)
+
+    def test_cancel_then_enabling_repeat_waits_for_next_unplug(self):
+        self.select_timer(15)
+        self.write("power", "Battery Power")
+        self.run_monitor("settle", 1)
+        self.select_timer(15, "idle")
+        self.run_monitor("settle", 1)
+        self.select_timer(15, "every")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "sleep-disabled").read_text().strip(), "0")
+        self.run_monitor("rearm", 3)
+        self.assertEqual((self.support / "status").read_text().strip(), "timed")
+
+    def test_once_does_not_rearm_after_expiry_then_unplug(self):
+        self.select_timer(15)
+        self.run_monitor("unplug-sleep", 2)
+        self.write("now", "1800000900")
+        self.run_monitor("rearm", 3)
+        self.assertEqual((self.support / "status").read_text().strip(), "battery")
+        self.assertEqual((self.root / "sleep-disabled").read_text().strip(), "0")
+
+    def test_reconnecting_ends_one_time_session_early(self):
+        self.select_timer(30)
+        self.write("power", "Battery Power")
+        self.run_monitor("rearm", 3)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+
+    def test_missing_session_cannot_restart_timer(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.run_monitor("expire", 2)
+        (self.support / "battery-session").unlink()
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+
+    def test_unreadable_preference_cannot_restart_timer(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.run_monitor("expire", 2)
+        self.state_file.unlink()
+        self.run_monitor("settle", 1)
+        self.select_timer()
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+
+    def test_expiry_restores_sleep_even_if_bookkeeping_is_read_only(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.run_monitor("settle", 1)
+        self.write("now", "1800000301")
+        self.support.chmod(0o555)
+        try:
+            self.run_monitor("settle", 1)
+            self.assertEqual((self.root / "sleep-disabled").read_text().strip(), "0")
+        finally:
+            self.support.chmod(0o755)
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.support / "override-active").read_text().strip(), "0")
+        self.assertEqual((self.support / "status").read_text().strip(), "battery")
+
+    def test_toggling_repeat_does_not_change_deadline_or_restart(self):
+        self.select_timer(15)
+        self.write("power", "Battery Power")
+        self.run_monitor("settle", 1)
+        self.write("now", "1800000100")
+        self.select_timer(15, "every")
+        self.run_monitor("settle", 1)
+        self.assertTrue((self.support / "battery-session").read_text().endswith(" 1800000900\n"))
+        self.write("now", "1800000900")
+        self.run_monitor("settle", 1)
+        self.select_timer(15, "once")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+
+    def test_legacy_expired_preference_stays_off(self):
+        self.state_file.write_text("1\n15 12345678-ABCD-ABCD-ABCD-123456789012\n")
+        self.write("power", "Battery Power")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "")
 
     def test_two_hour_deadline_and_precise_wakeup(self):
         self.select_timer(120)
@@ -209,7 +291,7 @@ esac
         self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
 
     def test_low_charge_ends_session_until_next_unplug(self):
-        self.select_timer(60)
+        self.select_timer(60, "every")
         self.write("power", "Battery Power")
         self.run_monitor("low", 3)
         self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
@@ -233,7 +315,7 @@ esac
         self.state_file.write_text("1\n")
         self.run_monitor("settle", 1)
         self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
-        self.state_file.write_text("1\n15 ABCDEF12-ABCD-ABCD-ABCD-123456789012\n")
+        self.state_file.write_text("1\n15 ABCDEF12-ABCD-ABCD-ABCD-123456789012 once\n")
         self.run_monitor("settle", 1)
         self.assertEqual((self.root / "changes").read_text(), "1\n0\n1\n")
         self.assertTrue((self.support / "battery-session").read_text().endswith(" 1800000900\n"))

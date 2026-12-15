@@ -16,7 +16,7 @@ trap cleanup EXIT
 
 /bin/mkdir -p "$resources" "$contents/MacOS"
 
-"$root/Scripts/swiftc.sh" "$root/Sources/PowerEvents.swift" "$root/Sources/PowerMonitor.swift" -o "$resources/power-monitor"
+"$root/Scripts/swiftc.sh" "$root/Sources/BatteryTimer.swift" "$root/Sources/PowerEvents.swift" "$root/Sources/PowerMonitor.swift" -o "$resources/power-monitor"
 /usr/bin/codesign --force --sign - "$resources/power-monitor"
 monitor_hash=$(/usr/bin/shasum -a 256 "$resources/power-monitor" | /usr/bin/awk '{print $1}')
 install_hash=$(/usr/bin/shasum -a 256 "$root/Resources/install-helper.sh" | /usr/bin/awk '{print $1}')
@@ -28,7 +28,7 @@ uninstall_hash=$(/usr/bin/shasum -a 256 "$root/Resources/uninstall-helper.sh" | 
     -e "s/@UNINSTALL_HELPER_SHA256@/$uninstall_hash/g" \
     "$root/Sources/LidAwake.swift" > "$build/LidAwake.swift"
 
-"$root/Scripts/swiftc.sh" "$root/Sources/PowerEvents.swift" \
+"$root/Scripts/swiftc.sh" "$root/Sources/BatteryTimer.swift" "$root/Sources/PowerEvents.swift" \
     "$root/Sources/LidBuddy.swift" -framework AppKit -framework CryptoKit \
     "$build/LidAwake.swift" -o "$contents/MacOS/LidAwake"
 
@@ -46,8 +46,8 @@ uninstall_hash=$(/usr/bin/shasum -a 256 "$root/Resources/uninstall-helper.sh" | 
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Lid Awake</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2.1</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>1.3</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>

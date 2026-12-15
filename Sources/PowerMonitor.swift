@@ -101,17 +101,32 @@ final class Monitor {
         return found ?? "0"
     }
 
-    private func timer(_ fields: [Substring], charge: Int?, now: Int, paused: Bool) throws -> Int? {
-        // Honor existing five-minute preferences from 1.1 without offering new ones.
-        guard fields.count == 3, let minutes = Int(fields[1]), [5,15,30,60,120].contains(minutes),
-              UUID(uuidString: String(fields[2])) != nil else { return nil }
-        let id = fields[2]
-        let saved = try read("battery-session")?.split(separator: " ") ?? []
-        let limit = now + minutes * 60
-        let end = saved.first == id ? (Int(saved.last ?? "") ?? 0) : limit
-        let valid = !paused && (charge ?? 0) > 20 && end > now && end <= limit
-        try save("battery-session", "\(id) \(valid ? end : 0)")
-        return valid ? end : nil
+    // Consume the request independently of its deadline. If the deadline
+    // disappears, the same preference cannot be mistaken for a fresh start.
+    private func timer(_ request: BatteryTimer, power: PowerReading, now: Int,
+                       paused: Bool) throws -> (deadline: Int?, record: String?) {
+        guard request.minutes > 0 else { return (nil, nil) }
+        if request.mode == .idle { return (nil, "\(request.id) 0") }
+        let previous = try request.session(read("battery-session"))
+        let seen = try read("timer-request")
+        let fresh = !request.legacy && previous == nil && seen != request.id
+        if seen != request.id { try save("timer-request", request.id) }
+        let armed = previous == -1 || fresh
+        var end = 0
+        if !paused {
+            switch power.source {
+            case .ac:
+                if armed || request.repeats { end = -1 }
+            case .battery:
+                if (power.charge ?? 0) > 20 {
+                    let limit = now + request.minutes * 60
+                    if armed { end = limit }
+                    else if let previous, previous > now, previous <= limit { end = previous }
+                }
+            case .unknown: break
+            }
+        }
+        return (end > 0 ? end : nil, "\(request.id) \(end)")
     }
 
     // Reconcile on events and deadline expiry. Periodically verify the global
@@ -124,6 +139,11 @@ final class Monitor {
             return delay == 0 ? max(1, try reconcile()) : delay
         }
         catch {
+            // A disk error must not strand an override we own. Keep the
+            // recovery marker until a later cycle can verify and clear it.
+            if (try? read("override-active")) == "1", (try? read("baseline")) == "0" {
+                _ = try? input.pmset(["-a", "disablesleep", "0"])
+            }
             verifiedAt = nil
             try? save("effective", "unknown")
             try? save("status", "error")
@@ -151,14 +171,14 @@ final class Monitor {
         if wasPaused && heat == .nominal && (try? input.lidClosed()) == false { paused = false }
         var pending = try read("pending-lid-sleep") == "1"
         var deadline: Int?
+        var record: String?
         var target: String?
         var status = "off"
         if enabled {
+            (deadline, record) = try timer(BatteryTimer(fields), power: power, now: now, paused: paused)
             if power.source == .ac {
-                try save("battery-session", nil)
                 if !paused { pending = false }
             } else if power.source == .battery {
-                deadline = try timer(fields, charge: power.charge, now: now, paused: paused)
                 if try read("last-power") == "AC Power" || deadline != nil { pending = true }
             }
             if paused {
@@ -177,15 +197,20 @@ final class Monitor {
         } else {
             pending = false
             paused = false
-            try save("battery-session", nil)
             if active == "1" { target = baseline }
         }
-        try save("pending-lid-sleep", pending ? "1" : nil)
-        try save("thermal-pause", paused ? "1" : nil)
-        if !enabled || power.source != .unknown {
-            try save("last-power", enabled ? power.source.rawValue : nil)
-        }
 
+        func persistSession() throws {
+            try save("battery-session", record)
+            try save("pending-lid-sleep", pending ? "1" : nil)
+            try save("thermal-pause", paused ? "1" : nil)
+            if !enabled || power.source != .unknown {
+                try save("last-power", enabled ? power.source.rawValue : nil)
+            }
+        }
+        // Require a durable deadline before keeping the Mac awake. In the
+        // opposite direction, restore sleep before bookkeeping can fail.
+        if target == "1" { try persistSession() }
         let checkLid = pending && (paused || status == "battery")
         if verifiedAt == nil || previousTarget != target || checkLid || abs(now - (verifiedAt ?? now)) >= 60 {
             effective = try readEffective()
@@ -199,6 +224,7 @@ final class Monitor {
             previousTarget = target
             verifiedAt = now
         }
+        if target != "1" { try persistSession() }
         if !enabled { try save("baseline", nil) }
         try save("effective", effective)
         try save("status", status)
