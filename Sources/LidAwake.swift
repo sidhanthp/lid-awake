@@ -35,6 +35,8 @@ private struct SystemSnapshot {
 @main
 final class LidAwakeApplication: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var face: LidBuddy?
+    private var blink: DispatchWorkItem?
     private var events: PowerEvents?
     private var refreshPending = false
     private var refreshTimer: Timer?
@@ -63,7 +65,7 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "Lid Awake"
+        statusItem.button?.image = LidBuddy.sleeping.image
         observeChanges()
         refreshStatus()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -72,6 +74,7 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        blink?.cancel()
         refreshTimer?.invalidate()
     }
 
@@ -195,6 +198,26 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func showFace(_ next: LidBuddy, on button: NSStatusBarButton) {
+        guard next != face else { return }
+        blink?.cancel()
+        let waking = face == .sleeping && next == .awake
+        face = next
+        button.image = next.image
+        guard waking, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+
+        // Blink once on wake. Status changes cancel either pending frame.
+        let close = DispatchWorkItem { [weak self, weak button] in
+            guard let self, let button else { return }
+            button.image = LidBuddy.sleeping.image
+            let reopen = DispatchWorkItem { [weak button] in button?.image = LidBuddy.awake.image }
+            self.blink = reopen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: reopen)
+        }
+        blink = close
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: close)
+    }
+
     private func rebuildMenu() {
         guard let button = statusItem.button else { return }
         let thermal = snapshot.helperRunning && snapshot.helperState == "thermal"
@@ -205,11 +228,9 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         let needsAttention = snapshot.helperConflict || snapshot.helperState == "error"
             || (snapshot.enabled && !snapshot.helperRunning)
             || (snapshot.helperInstalled && !snapshot.helperRunning)
-        let symbol = needsAttention
-            ? "exclamationmark.triangle"
-            : thermal ? "thermometer.high" : timed ? "timer" : (snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled ? "bolt.fill" : "moon.zzz")
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Lid Awake")
-        button.image?.isTemplate = true
+        let awake = timed || (snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled)
+        let next: LidBuddy = needsAttention ? .warning : thermal ? .cooling : awake ? .awake : .sleeping
+        showFace(next, on: button)
         button.title = timed && remaining > 0 ? " \(remaining)m" : ""
         let tooltipStatus: String
         if snapshot.helperConflict {
@@ -236,6 +257,8 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             tooltipStatus = "off; normal sleep"
         }
         button.toolTip = "Lid Awake — \(tooltipStatus)"
+
+        button.setAccessibilityLabel("Lid Awake — \(tooltipStatus)")
 
         let menu = NSMenu()
         menu.autoenablesItems = false

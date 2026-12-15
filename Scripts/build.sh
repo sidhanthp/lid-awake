@@ -29,7 +29,7 @@ uninstall_hash=$(/usr/bin/shasum -a 256 "$root/Resources/uninstall-helper.sh" | 
     "$root/Sources/LidAwake.swift" > "$build/LidAwake.swift"
 
 "$root/Scripts/swiftc.sh" "$root/Sources/PowerEvents.swift" \
-    -framework AppKit -framework CryptoKit \
+    "$root/Sources/LidBuddy.swift" -framework AppKit -framework CryptoKit \
     "$build/LidAwake.swift" -o "$contents/MacOS/LidAwake"
 
 /bin/cp "$root/Resources/install-helper.sh" "$resources/install-helper.sh"
@@ -46,8 +46,8 @@ uninstall_hash=$(/usr/bin/shasum -a 256 "$root/Resources/uninstall-helper.sh" | 
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Lid Awake</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2</string>
-    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleShortVersionString</key><string>1.2.1</string>
+    <key>CFBundleVersion</key><string>4</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>

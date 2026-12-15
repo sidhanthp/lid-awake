@@ -2,6 +2,10 @@
 
 Lid Awake is a macOS menu bar switch that keeps a Mac awake while its lid is closed and it is connected to AC power. By default it restores normal sleep as soon as you unplug. You can also keep it awake briefly on battery.
 
+## Lid Buddy
+
+The little laptop in the menu bar closes its eyes for normal sleep, opens them while keeping the Mac awake, and squints during a thermal pause. A battery timer shows the minutes remaining beside it. A warning triangle replaces the face when the monitor needs attention. The single blink on wake respects Reduce Motion.
+
 ## Build
 
 Requirements: macOS 13 or later, Apple silicon, and a working Xcode or Command Line Tools Swift toolchain.
