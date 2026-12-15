@@ -26,12 +26,19 @@ uninstall_hash=$(/usr/bin/shasum -a 256 "$root/Resources/uninstall-helper.sh" | 
     -e "s/@UNINSTALL_HELPER_SHA256@/$uninstall_hash/g" \
     "$root/Sources/LidAwake.swift" > "$build/LidAwake.swift"
 
-developer_dir=$(/usr/bin/xcode-select -p)
-if [ "$developer_dir" = "/Library/Developer/CommandLineTools" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-    developer_dir="/Applications/Xcode.app/Contents/Developer"
-fi
+developer_dir=${DEVELOPER_DIR:-$(/usr/bin/xcode-select -p)}
 sdk=$(/usr/bin/env DEVELOPER_DIR="$developer_dir" /usr/bin/xcrun --sdk macosx --show-sdk-path)
-/usr/bin/env DEVELOPER_DIR="$developer_dir" /usr/bin/xcrun --sdk macosx swiftc \
+# Some Command Line Tools upgrades leave two identical SwiftBridging maps.
+# Hide only the obsolete duplicate for this compilation.
+set --
+maps="$developer_dir/usr/include/swift"
+if [ -f "$maps/module.modulemap" ] && /usr/bin/diff -q -I "^// Copyright" "$maps/module.modulemap" "$maps/bridging.modulemap" >/dev/null 2>&1; then
+    : > "$build/empty.modulemap"
+    printf '{"version":0,"roots":[{"type":"file","name":"%s/module.modulemap","external-contents":"%s/empty.modulemap"}]}\n' \
+        "$maps" "$build" > "$build/swift-overlay.json"
+    set -- -vfsoverlay "$build/swift-overlay.json"
+fi
+/usr/bin/env DEVELOPER_DIR="$developer_dir" /usr/bin/xcrun --sdk macosx swiftc "$@" -parse-as-library \
     -O -target arm64-apple-macosx13.0 -sdk "$sdk" \
     -framework AppKit -framework CryptoKit \
     "$build/LidAwake.swift" -o "$contents/MacOS/LidAwake"
@@ -51,8 +58,8 @@ sdk=$(/usr/bin/env DEVELOPER_DIR="$developer_dir" /usr/bin/xcrun --sdk macosx --
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Lid Awake</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>

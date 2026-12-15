@@ -1,6 +1,6 @@
 # Lid Awake
 
-Lid Awake is a macOS menu bar switch that keeps a Mac awake while its lid is closed and it is connected to AC power. It restores normal sleep on battery and asks macOS to sleep if AC is disconnected while the lid is closed.
+Lid Awake is a macOS menu bar switch that keeps a Mac awake while its lid is closed and it is connected to AC power. By default it restores normal sleep as soon as you unplug. You can also keep it awake briefly on battery.
 
 ## Build
 
@@ -14,10 +14,19 @@ Choose **Keep Awake While Plugged In** in the menu bar. The first enable asks fo
 
 The local build is ad-hoc signed and is not notarized. macOS may require you to approve opening it. This repository does not include a prebuilt binary.
 
+## Battery timer
+
+With **Keep Awake While Plugged In** checked, choose **After Unplugging** and select 5, 15, 30, or 60 minutes. The first selection on an older installation prompts for administrator authentication to upgrade the monitor.
+
+- The timer starts when the monitor sees battery power, including when you select a duration while already unplugged. It counts down with the lid open or closed. The menu bar shows minutes left and the menu shows the end time.
+- Reconnecting power resets the timer for the next unplug. The duration is remembered. Use **Restart** for another session or **Sleep Normally** to cancel and return to the default.
+- At the deadline, at 20% battery or below, or if charge is unreadable, the monitor restores normal sleep. If the lid is closed it also asks macOS to sleep. A timer continues if you quit the menu bar app.
+- Choose **Sleep Normally** before putting the laptop in a bag.
+
 ## Behavior
 
 - While enabled on AC, the monitor disables macOS system sleep, including idle sleep. The display can still turn off.
-- On battery, the monitor restores normal lid sleep. If it observes AC power being disconnected while the lid is closed, it restores the sleep setting and requests immediate sleep.
+- Without a timer, unplugging with the lid closed restores normal lid sleep and requests immediate sleep.
 - Reconnecting AC while the switch remains enabled restores the awake setting.
 - Turning the switch off restores the system sleep setting captured when the switch was enabled. **Remove Background Monitor…** removes the helper and restores that saved setting.
 - Power changes are checked every few seconds. Keep the Mac on a hard, ventilated surface while it runs with the lid closed; it may get warm and use more power.

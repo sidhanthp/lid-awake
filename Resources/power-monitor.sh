@@ -12,6 +12,7 @@ active_file="$support_dir/override-active"
 pending_sleep_file="$support_dir/pending-lid-sleep"
 status_file="$support_dir/status"
 effective_file="$support_dir/effective"
+session_file="$support_dir/battery-session"
 last_target=
 last_mode=
 cycles=0
@@ -61,11 +62,58 @@ read_lid_state() {
 
 read_power_source() {
     output=$("$pmset" -g batt 2>/dev/null) || return 1
-    source=$(printf '%s\n' "$output" | "$awk" -F "'" '/Now drawing from/ { print $2; exit }')
-    case "$source" in
-        "AC Power"|"Battery Power") printf '%s\n' "$source" ;;
+    printf '%s\n' "$output" | "$awk" -F "'" '
+        /Now drawing from/ { source = $2 }
+        /InternalBattery/ && match($0, /[0-9]+%/) {
+            charge = substr($0, RSTART, RLENGTH - 1)
+        }
+        END {
+            if (source == "AC Power") print "AC"
+            else if (source == "Battery Power") print "Battery", charge
+        }
+    '
+}
+
+# The preference is user-written. Only fixed durations and decimal timestamps
+# may enter arithmetic. The root-owned deadline survives monitor restarts.
+valid_epoch() {
+    case "$1" in
+        [1-9]?????????) case "$1" in *[!0-9]*) return 1 ;; esac ;;
         *) return 1 ;;
     esac
+}
+
+battery_timer() {
+    case "$minutes" in 5|15|30|60) ;; *) return 1 ;; esac
+    case "$request" in
+        ""|*[!A-F0-9-]*) return 1 ;;
+    esac
+    [ "${#request}" -eq 36 ] || return 1
+    saved_request=
+    deadline=
+    if [ -e "$session_file" ]; then
+        read -r saved_request deadline < "$session_file" || return 1
+    fi
+    if [ "$saved_request" = "$request" ] && [ "$deadline" = "0" ]; then
+        return 1
+    fi
+    now=$(/bin/date +%s) || return 1
+    valid_epoch "$now" || return 1
+    if [ "$saved_request" != "$request" ]; then
+        # AC arms the next unplug. A new selection on battery starts now.
+        deadline=$((now + minutes * 60))
+        write_value "$session_file" "$request $deadline" || return 1
+    fi
+    valid_epoch "$deadline" || return 1
+    case "$charge" in
+        [1-9]|[1-9][0-9]|100) ;;
+        *) charge=0 ;;
+    esac
+    if [ "$charge" -le 20 ] || [ "$deadline" -le "$now" ] || [ "$deadline" -gt "$((now + minutes * 60))" ]; then
+        write_value "$session_file" "$request 0" || true
+        return 1
+    fi
+    return 0
 }
 
 publish() {
@@ -78,8 +126,13 @@ publish() {
 while :; do
     cycles=$((cycles + 1))
     enabled=0
+    minutes=
+    request=
     if [ -n "$state_file" ] && [ -r "$state_file" ]; then
-        IFS= read -r enabled < "$state_file" || enabled=0
+        {
+            IFS= read -r enabled || enabled=0
+            read -r minutes request || minutes=
+        } < "$state_file"
     fi
 
     pending_sleep=0
@@ -148,7 +201,22 @@ while :; do
 
     power_source=
     if [ "$enabled" = "1" ] || [ "$active" = "1" ] || [ "$pending_sleep" = "1" ]; then
-        power_source=$(read_power_source) || power_source=
+        reading=$(read_power_source)
+        case "$reading" in
+            AC) power_source="AC Power" ;;
+            Battery*) power_source="Battery Power"; charge=${reading#Battery } ;;
+        esac
+    fi
+    timed=0
+    if [ "$enabled" != "1" ] || [ "$power_source" = "AC Power" ]; then
+        if [ -e "$session_file" ]; then /bin/rm -f "$session_file"; fi
+    elif [ "$power_source" = "Battery Power" ] && battery_timer; then
+        # Record a deferred lid check even if started while already unplugged.
+        if [ "$pending_sleep" = "1" ] || write_value "$pending_sleep_file" 1; then
+            pending_sleep=1
+            timed=1
+            last_power_source="Battery Power"
+        fi
     fi
     if [ "$enabled" = "1" ] && [ "$last_power_source" = "AC Power" ] && [ "$power_source" = "Battery Power" ]; then
         pending_sleep=1
@@ -198,7 +266,13 @@ while :; do
     if [ "$enabled" = "1" ]; then
         case "$power_source" in
             "AC Power") target=1; mode=on ;;
-            "Battery Power") target=0; mode=battery ;;
+            "Battery Power")
+                if [ "$timed" = "1" ]; then
+                    target=1; mode=timed
+                else
+                    target=0; mode=battery
+                fi
+                ;;
             *)
                 if [ "$active" = "1" ]; then
                     target=$baseline
@@ -221,7 +295,7 @@ while :; do
     elif [ "$mode" != "$last_mode" ] || [ $((cycles % 30)) -eq 0 ]; then
         check_now=1
     fi
-    if [ "$pending_sleep" = "1" ] && [ "$power_source" = "Battery Power" ]; then
+    if [ "$pending_sleep" = "1" ] && [ "$mode" = "battery" ]; then
         check_now=1
     fi
 
@@ -277,6 +351,7 @@ while :; do
                 fi
 
                 case "$mode" in
+                    timed) publish timed "$current" ;;
                     on) publish active "$current" ;;
                     battery) publish battery "$current" ;;
                     off|restore) publish off "$current" ;;
@@ -299,8 +374,8 @@ while :; do
                         closed)
                             # Re-read both inputs just before sleep so a quick
                             # reconnect or lid opening does not trigger stale sleep.
-                            final_power_source=$(read_power_source) || final_power_source=unknown
-                            if [ "$final_power_source" = "AC Power" ]; then
+                            final_power_source=$(read_power_source)
+                            if [ "$final_power_source" = "AC" ]; then
                                 if /bin/rm -f "$pending_sleep_file"; then
                                     pending_sleep=0
                                 fi
@@ -308,7 +383,7 @@ while :; do
                                 last_mode=$mode
                                 continue
                             fi
-                            if [ "$final_power_source" != "Battery Power" ]; then
+                            if [ "${final_power_source%% *}" != "Battery" ]; then
                                 publish error "$current"
                                 last_target=
                                 last_mode=error

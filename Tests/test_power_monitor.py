@@ -27,6 +27,8 @@ class PowerMonitorTests(unittest.TestCase):
         self.state_file = self.root / "enabled"
         self.state_file.write_text("1\n")
         self.write("power", "AC Power")
+        self.write("charge", "85")
+        self.write("now", "1800000000")
         self.write("lid", "Yes")
         self.write("sleep-disabled", "0")
         self.write("ticks", "0")
@@ -46,6 +48,7 @@ class PowerMonitorTests(unittest.TestCase):
     def make_test_copy(self) -> str:
         source = MONITOR.read_text()
         replacements = {
+            "/bin/date +%s": 'cat "$TEST_ROOT/now"',
             "pmset=/usr/bin/pmset": f"pmset={shlex.quote(str(self.bin / 'pmset'))}",
             "ioreg=/usr/sbin/ioreg": f"ioreg={shlex.quote(str(self.bin / 'ioreg'))}",
             "sleep_bin=/bin/sleep": f"sleep_bin={shlex.quote(str(self.bin / 'tick'))}",
@@ -65,6 +68,7 @@ case "${1-}:${2-}" in
     -g:batt)
         source=$(cat "$TEST_ROOT/power")
         printf "Now drawing from '%s'\n" "$source"
+        printf ' -InternalBattery-0 %s%%; discharging\n' "$(cat "$TEST_ROOT/charge")"
         ;;
     -g:everything)
         printf 'System-wide power settings:\nCurrently in use:\n SleepDisabled %s\nINVOKE:\n' "$(cat "$TEST_ROOT/sleep-disabled")"
@@ -112,6 +116,11 @@ case "$SCENARIO:$count" in
         ;;
 esac
 case "$SCENARIO:$count" in
+    expire:1) printf '1800000300' > "$TEST_ROOT/now" ;;
+    low:1) printf '20' > "$TEST_ROOT/charge" ;;
+    low:2) printf '21' > "$TEST_ROOT/charge" ;;
+    rearm:1) printf 'AC Power' > "$TEST_ROOT/power" ;;
+    rearm:2) printf 'Battery Power' > "$TEST_ROOT/power" ;;
     lid-open:1) printf 'No' > "$TEST_ROOT/lid" ;;
     disable:1) printf '0\n' > "$TEST_ROOT/enabled" ;;
 esac
@@ -126,6 +135,7 @@ fi
             path.chmod(0o755)
 
     def run_monitor(self, scenario: str, stop_after_ticks: int = 4) -> None:
+        self.write("ticks", "0")
         env = os.environ.copy()
         env.update(
             TEST_ROOT=str(self.root),
@@ -146,6 +156,70 @@ fi
             _, stderr = process.communicate()
             self.fail(f"monitor did not stop within the test window: {stderr}")
         self.assertEqual(process.returncode, -signal.SIGTERM, stderr)
+
+    def select_timer(self, minutes=5):
+        self.state_file.write_text(f"1\n{minutes} 12345678-ABCD-ABCD-ABCD-123456789012\n")
+
+    def test_unplug_defers_sleep_until_original_deadline_across_restart(self):
+        self.select_timer()
+        self.run_monitor("unplug-sleep", 2)
+        self.assertEqual((self.support / "status").read_text().strip(), "timed")
+        self.assertEqual((self.root / "changes").read_text(), "1\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
+        self.write("now", "1800000299")
+        self.run_monitor("expire", 3)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
+        self.assertFalse((self.support / "pending-lid-sleep").exists())
+
+    def test_timer_started_on_battery_expires_with_lid_open(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.write("lid", "No")
+        self.run_monitor("expire")
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
+
+    def test_low_charge_ends_session_until_next_unplug(self):
+        self.select_timer(60)
+        self.write("power", "Battery Power")
+        self.run_monitor("low", 3)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
+        self.run_monitor("rearm", 3)
+        self.assertEqual((self.support / "status").read_text().strip(), "timed")
+
+    def test_disable_during_timer_restores_without_forcing_sleep(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.run_monitor("disable")
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
+        self.assertFalse((self.support / "battery-session").exists())
+
+    def test_cancel_then_restart_on_battery(self):
+        self.select_timer()
+        self.write("power", "Battery Power")
+        self.write("lid", "No")
+        self.run_monitor("settle", 1)
+        self.state_file.write_text("1\n")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.state_file.write_text("1\n15 ABCDEF12-ABCD-ABCD-ABCD-123456789012\n")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n1\n")
+        self.assertTrue((self.support / "battery-session").read_text().endswith(" 1800000900\n"))
+
+    def test_invalid_duration_cannot_enable_timer(self):
+        self.select_timer(999)
+        self.run_monitor("unplug-sleep")
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
+
+    def test_missing_charge_prevents_timer(self):
+        self.select_timer()
+        self.write("charge", "")
+        self.run_monitor("unplug-sleep")
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
 
     def test_unplug_with_closed_lid_restores_sleep_and_requests_sleep_once(self) -> None:
         self.run_monitor("unplug-sleep")

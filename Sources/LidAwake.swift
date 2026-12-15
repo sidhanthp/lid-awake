@@ -40,6 +40,9 @@ private struct SystemSnapshot {
     let helperInstalled: Bool
     let helperRunning: Bool
     let helperConflict: Bool
+    var minutes = 0
+    var deadline: Date? = nil
+    var needsUpdate = false
     let helperState: String
 }
 
@@ -112,12 +115,19 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         let helperConflict = (helperInstalled || helperRunning) && configuredStatePath != AppConfig.statePath.path
         let statePath = helperConflict ? (configuredStatePath ?? AppConfig.statePath.path) : AppConfig.statePath.path
 
-        let enabled: Bool
-        if let value = try? String(contentsOfFile: statePath, encoding: .utf8) {
-            enabled = value.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-        } else {
-            enabled = false
+        let fields = (try? String(contentsOfFile: statePath, encoding: .utf8))?
+            .split(whereSeparator: \.isWhitespace).map(String.init) ?? []
+        let enabled = fields.first == "1"
+        let minutes = fields.count == 3 ? Int(fields[1]) ?? 0 : 0
+        let session = (try? String(contentsOf: AppConfig.systemSupportDirectory.appendingPathComponent("battery-session"),
+                                   encoding: .utf8))?.split(whereSeparator: \.isWhitespace).map(String.init) ?? []
+        var deadline: Date?
+        if enabled, minutes > 0, session.count == 2, session[0] == fields[2],
+           let seconds = TimeInterval(session[1]), seconds > 0 {
+            deadline = Date(timeIntervalSince1970: seconds)
         }
+        let installedData = try? Data(contentsOf: URL(fileURLWithPath: AppConfig.helperPath))
+        let needsUpdate = helperInstalled && !(installedData.map { resourceHashMatches($0, named: "power-monitor") } ?? false)
 
         let batteryOutput = run("/usr/bin/pmset", ["-g", "batt"]) ?? ""
         let powerSource: PowerSource
@@ -147,6 +157,9 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             helperInstalled: helperInstalled,
             helperRunning: helperRunning,
             helperConflict: helperConflict,
+            minutes: minutes,
+            deadline: deadline,
+            needsUpdate: needsUpdate,
             helperState: helperState
         )
     }
@@ -187,15 +200,18 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         guard let button = statusItem.button else { return }
-        let needsAttention = snapshot.helperConflict
+        let timed = snapshot.powerSource == .battery && snapshot.helperState == "timed"
+            && snapshot.sleepDisabled && snapshot.enabled
+        let remaining = snapshot.deadline.map { max(0, Int(ceil($0.timeIntervalSinceNow / 60))) } ?? 0
+        let needsAttention = snapshot.helperConflict || snapshot.helperState == "error"
             || (snapshot.enabled && !snapshot.helperRunning)
             || (snapshot.helperInstalled && !snapshot.helperRunning)
         let symbol = needsAttention
             ? "exclamationmark.triangle"
-            : (snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled ? "bolt.fill" : "moon.zzz")
+            : timed ? "timer" : (snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled ? "bolt.fill" : "moon.zzz")
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Lid Awake")
         button.image?.isTemplate = true
-        button.title = ""
+        button.title = timed && remaining > 0 ? " \(remaining)m" : ""
         let tooltipStatus: String
         if snapshot.helperConflict {
             tooltipStatus = "monitor belongs to another account"
@@ -203,6 +219,10 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             tooltipStatus = "sleep setting could not be confirmed"
         } else if snapshot.helperInstalled && !snapshot.helperRunning {
             tooltipStatus = "background monitor is not running"
+        } else if timed {
+            tooltipStatus = "awake on battery, \(remaining) min left"
+        } else if snapshot.enabled && snapshot.minutes > 0 {
+            tooltipStatus = "awake on AC and for \(snapshot.minutes) min after unplugging"
         } else if snapshot.enabled {
             tooltipStatus = "enabled on AC; normal sleep on battery"
         } else if snapshot.sleepDisabled {
@@ -225,6 +245,29 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         toggle.isEnabled = !actionInFlight && !snapshot.helperConflict
         menu.addItem(toggle)
 
+        let battery = NSMenuItem(title: "After Unplugging", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        choices.autoenablesItems = false
+        for minutes in [0, 5, 15, 30, 60] {
+            let title = minutes == 0 ? "Sleep Normally" : "Stay Awake for \(minutes) Minutes"
+            let item = NSMenuItem(title: title, action: #selector(selectDuration(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = minutes
+            item.state = snapshot.minutes == minutes ? .on : .off
+            choices.addItem(item)
+        }
+        battery.submenu = choices
+        battery.isEnabled = snapshot.enabled && !actionInFlight && !snapshot.helperConflict
+        menu.addItem(battery)
+        if snapshot.powerSource == .battery && snapshot.minutes > 0 && snapshot.enabled {
+            let item = NSMenuItem(title: "Restart \(snapshot.minutes)-Minute Timer", action: #selector(selectDuration(_:)), keyEquivalent: "")
+            item.tag = snapshot.minutes
+            item.target = self
+            item.isEnabled = battery.isEnabled
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+
         let power = NSMenuItem(title: "Power: \(snapshot.powerSource.description)", action: nil, keyEquivalent: "")
         power.isEnabled = false
         menu.addItem(power)
@@ -242,6 +285,8 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             statusTitle = "Status: Background monitor needs setup"
         } else if snapshot.helperState == "error" {
             statusTitle = "Status: Couldn’t confirm the sleep setting"
+        } else if timed, let deadline = snapshot.deadline {
+            statusTitle = "Status: Awake until " + DateFormatter.localizedString(from: deadline, dateStyle: .none, timeStyle: .short)
         } else if snapshot.enabled && snapshot.powerSource == .ac && snapshot.sleepDisabled {
             statusTitle = "Status: Awake with the lid closed"
         } else if snapshot.enabled && snapshot.powerSource == .battery && !snapshot.sleepDisabled {
@@ -261,7 +306,9 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         status.isEnabled = false
         menu.addItem(status)
 
-        let behavior = NSMenuItem(title: "When on: sleep off on AC • normal on battery", action: nil, keyEquivalent: "")
+        let detail = snapshot.minutes == 0 ? "Normal sleep on battery" :
+            "After unplugging: \(snapshot.minutes) min or until 20% battery"
+        let behavior = NSMenuItem(title: snapshot.enabled ? detail : "Turn on to configure battery use", action: nil, keyEquivalent: "")
         behavior.isEnabled = false
         menu.addItem(behavior)
 
@@ -313,24 +360,48 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
         installHelper()
     }
 
-    private func writeState(_ enabled: Bool) throws {
+    @objc private func selectDuration(_ sender: NSMenuItem) {
+        guard snapshot.enabled, !actionInFlight, !snapshot.helperConflict else { return }
+        let minutes = sender.tag
+        let save = { [weak self] in
+            guard let self else { return }
+            do {
+                try self.writeState(true, minutes: minutes)
+            } catch {
+                self.showAlert(title: "Couldn’t save the timer", message: error.localizedDescription)
+            }
+            self.refreshStatus()
+        }
+        if snapshot.needsUpdate || !snapshot.helperRunning {
+            installHelper(afterUpdate: save)
+        } else {
+            save()
+        }
+    }
+
+    private func writeState(_ enabled: Bool, minutes: Int? = nil) throws {
         try FileManager.default.createDirectory(
             at: AppConfig.supportDirectory,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o755]
         )
-        try (enabled ? "1\n" : "0\n").write(to: AppConfig.statePath, atomically: true, encoding: .utf8)
+        let duration = minutes ?? snapshot.minutes
+        var state = enabled ? "1\n" : "0\n"
+        if duration > 0 {
+            state += "\(duration) \(UUID().uuidString)\n"
+        }
+        try state.write(to: AppConfig.statePath, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: AppConfig.statePath.path)
     }
 
-    private func installHelper(recovering: Bool = false) {
+    private func installHelper(recovering: Bool = false, afterUpdate: (() -> Void)? = nil) {
         guard let helperURL = Bundle.main.url(forResource: "power-monitor", withExtension: "sh"),
               let installerURL = Bundle.main.url(forResource: "install-helper", withExtension: "sh"),
               let helperData = try? Data(contentsOf: helperURL),
               let installerData = try? Data(contentsOf: installerURL),
               Self.resourceHashMatches(helperData, named: "power-monitor"),
               Self.resourceHashMatches(installerData, named: "install-helper") else {
-            try? writeState(false)
+            if afterUpdate == nil { try? writeState(false) }
             showAlert(title: "App files could not be verified", message: "Replace Lid Awake with a fresh copy and try again.")
             refreshStatus()
             return
@@ -357,21 +428,23 @@ final class LidAwakeApplication: NSObject, NSApplicationDelegate {
             ) { [weak self] success, details in
                 guard let self else { return }
                 self.actionInFlight = false
-                if !success {
-                    if !recovering { try? self.writeState(false) }
+                if success {
+                    afterUpdate?()
+                } else {
+                    if !recovering && afterUpdate == nil { try? self.writeState(false) }
                     self.showAlert(
                         title: recovering ? "Sleep setting couldn’t be restored" : "Background monitor wasn’t installed",
                         message: details.isEmpty
                             ? (recovering
                                 ? "The monitor is stopped. Sign in as an administrator and try again."
-                                : "The administrator request was cancelled. Lid Awake is off.")
+                                : "The administrator request was cancelled.")
                             : details
                     )
                 }
                 self.refreshStatus()
             }
         } catch {
-            if !recovering { try? writeState(false) }
+            if !recovering && afterUpdate == nil { try? writeState(false) }
             showAlert(title: "Couldn’t prepare the background monitor", message: error.localizedDescription)
             refreshStatus()
         }
