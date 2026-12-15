@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shlex
-import signal
 import subprocess
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MONITOR = ROOT / "Resources" / "power-monitor.sh"
+MONITOR = ROOT / "build" / "monitor-test"
 
 
 class PowerMonitorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(["Scripts/swiftc.sh", "-DTESTING", "Sources/PowerEvents.swift",
+                        "Sources/PowerMonitor.swift", "Tests/MonitorHarness.swift", "-o", str(MONITOR)],
+                       cwd=ROOT, check=True)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="lid-awake-test-")
         self.root = Path(self.temporary.name)
@@ -28,6 +32,8 @@ class PowerMonitorTests(unittest.TestCase):
         self.state_file.write_text("1\n")
         self.write("power", "AC Power")
         self.write("charge", "85")
+        self.write("thermal", "0")
+        self.write("checks", "")
         self.write("now", "1800000000")
         self.write("lid", "Yes")
         self.write("sleep-disabled", "0")
@@ -36,8 +42,6 @@ class PowerMonitorTests(unittest.TestCase):
         self.write("sleepnow-count", "0")
         self.write("changes", "")
         self.install_stubs()
-        self.monitor = self.root / "power-monitor.sh"
-        self.monitor.write_text(self.make_test_copy())
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -45,32 +49,12 @@ class PowerMonitorTests(unittest.TestCase):
     def write(self, name: str, value: str) -> None:
         (self.root / name).write_text(value)
 
-    def make_test_copy(self) -> str:
-        source = MONITOR.read_text()
-        replacements = {
-            "/bin/date +%s": 'cat "$TEST_ROOT/now"',
-            "pmset=/usr/bin/pmset": f"pmset={shlex.quote(str(self.bin / 'pmset'))}",
-            "ioreg=/usr/sbin/ioreg": f"ioreg={shlex.quote(str(self.bin / 'ioreg'))}",
-            "sleep_bin=/bin/sleep": f"sleep_bin={shlex.quote(str(self.bin / 'tick'))}",
-            'support_dir="/Library/Application Support/Lid Awake (Public Build)"': f"support_dir={shlex.quote(str(self.support))}",
-            '/usr/sbin/chown root:wheel "$temporary" || return 1': ": # ownership is irrelevant in the private test directory",
-        }
-        for old, new in replacements.items():
-            if source.count(old) != 1:
-                raise AssertionError(f"Expected exactly one test seam for {old!r}")
-            source = source.replace(old, new, 1)
-        return source
-
     def install_stubs(self) -> None:
         pmset = r'''#!/bin/sh
 set -eu
 case "${1-}:${2-}" in
-    -g:batt)
-        source=$(cat "$TEST_ROOT/power")
-        printf "Now drawing from '%s'\n" "$source"
-        printf ' -InternalBattery-0 %s%%; discharging\n' "$(cat "$TEST_ROOT/charge")"
-        ;;
-    -g:everything)
+    -g:)
+        echo check >> "$TEST_ROOT/checks"
         printf 'System-wide power settings:\nCurrently in use:\n SleepDisabled %s\nINVOKE:\n' "$(cat "$TEST_ROOT/sleep-disabled")"
         ;;
     -a:disablesleep)
@@ -116,6 +100,9 @@ case "$SCENARIO:$count" in
         ;;
 esac
 case "$SCENARIO:$count" in
+    hot:1) printf '2' > "$TEST_ROOT/thermal" ;;
+    critical:1) printf '3' > "$TEST_ROOT/thermal" ;;
+    two-hours:1) printf '1800007200' > "$TEST_ROOT/now" ;;
     expire:1) printf '1800000300' > "$TEST_ROOT/now" ;;
     low:1) printf '20' > "$TEST_ROOT/charge" ;;
     low:2) printf '21' > "$TEST_ROOT/charge" ;;
@@ -124,9 +111,6 @@ case "$SCENARIO:$count" in
     lid-open:1) printf 'No' > "$TEST_ROOT/lid" ;;
     disable:1) printf '0\n' > "$TEST_ROOT/enabled" ;;
 esac
-if [ "$count" -ge "$STOP_AFTER_TICKS" ]; then
-    /bin/kill -TERM "$PPID"
-fi
 /bin/sleep 0.01
 '''
         for name, content in (("pmset", pmset), ("ioreg", ioreg), ("tick", tick)):
@@ -143,7 +127,7 @@ fi
             STOP_AFTER_TICKS=str(stop_after_ticks),
         )
         process = subprocess.Popen(
-            ["/bin/sh", str(self.monitor), str(self.state_file)],
+            [str(MONITOR)],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -155,10 +139,54 @@ fi
             process.kill()
             _, stderr = process.communicate()
             self.fail(f"monitor did not stop within the test window: {stderr}")
-        self.assertEqual(process.returncode, -signal.SIGTERM, stderr)
+        self.assertEqual(process.returncode, 0, stderr)
 
     def select_timer(self, minutes=5):
         self.state_file.write_text(f"1\n{minutes} 12345678-ABCD-ABCD-ABCD-123456789012\n")
+
+    def test_two_hour_deadline_and_precise_wakeup(self):
+        self.select_timer(120)
+        self.run_monitor("unplug-sleep", 2)
+        self.write("now", "1800007199")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "delay").read_text(), "1")
+        self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
+        self.run_monitor("two-hours", 3)
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+
+    def test_serious_heat_on_ac_pauses_until_nominal_and_lid_open(self):
+        self.run_monitor("hot")
+        self.assertEqual((self.support / "status").read_text().strip(), "thermal")
+        self.assertEqual((self.root / "sleepnow-count").read_text().strip(), "1")
+        self.write("thermal", "0")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.write("lid", "No")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n1\n")
+
+    def test_critical_heat_ends_timer_without_sleeping_open_laptop(self):
+        self.select_timer(30)
+        self.write("power", "Battery Power")
+        self.write("lid", "No")
+        self.run_monitor("critical")
+        self.assertEqual((self.support / "status").read_text().strip(), "thermal")
+        self.write("thermal", "0")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.root / "changes").read_text(), "1\n0\n")
+        self.assertEqual((self.root / "sleepnow-count").read_text(), "0")
+
+    def test_unchanged_events_do_not_spawn_more_power_checks(self):
+        self.run_monitor("settle", 10)
+        self.assertEqual(len((self.root / "checks").read_text().splitlines()), 3)
+        self.assertEqual((self.root / "delay").read_text(), "60")
+
+    def test_corrupt_recovery_does_not_overwrite_baseline(self):
+        (self.support / "override-active").write_text("1")
+        self.run_monitor("settle", 1)
+        self.assertEqual((self.support / "status").read_text().strip(), "error")
+        self.assertFalse((self.support / "baseline").exists())
 
     def test_unplug_defers_sleep_until_original_deadline_across_restart(self):
         self.select_timer()

@@ -131,16 +131,14 @@ failed_start() {
     exit 1
 }
 
-printf '%s' "$monitor_base64" | /usr/bin/base64 -D > "$temporary/monitor.sh"
+printf '%s' "$monitor_base64" | /usr/bin/base64 -D > "$temporary/monitor"
 printf '%s' "$plist_base64" | /usr/bin/base64 -D > "$temporary/daemon.plist"
+/usr/bin/codesign --verify --strict "$temporary/monitor"
 /usr/bin/plutil -lint "$temporary/daemon.plist" >/dev/null
 
 /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons "$support_dir"
 /usr/sbin/chown root:wheel /Library/PrivilegedHelperTools /Library/LaunchDaemons "$support_dir"
 /bin/chmod 755 /Library/PrivilegedHelperTools /Library/LaunchDaemons "$support_dir"
-/usr/bin/install -o root -g wheel -m 755 "$temporary/monitor.sh" "$helper_path"
-/usr/bin/install -o root -g wheel -m 644 "$temporary/daemon.plist" "$plist_path"
-
 if [ ! -e "$active_file" ] && [ -e "$baseline_file" ]; then
     echo "The saved helper state is missing. Existing recovery files were preserved." >&2
     exit 1
@@ -155,16 +153,19 @@ if [ ! -e "$effective_file" ]; then
     write_value "$effective_file" unknown
 fi
 
+# Stage both files before stopping the old process. An older daemon may
+# still use /bin/sh, which cannot launch the replacement native executable.
 if ! stop_monitor; then
     echo "The existing monitor could not be stopped safely. Its files were preserved." >&2
     exit 1
+fi
+if ! /usr/bin/install -o root -g wheel -m 755 "$temporary/monitor" "$helper_path" ||
+   ! /usr/bin/install -o root -g wheel -m 644 "$temporary/daemon.plist" "$plist_path"; then
+    failed_start "macOS could not install the background monitor."
 fi
 if ! /bin/launchctl enable "system/$label"; then
     failed_start "macOS could not enable the background monitor."
 fi
 if ! /bin/launchctl bootstrap system "$plist_path"; then
-    failed_start "macOS could not start the background monitor."
-fi
-if ! /bin/launchctl kickstart -k "system/$label"; then
     failed_start "macOS could not start the background monitor."
 fi
